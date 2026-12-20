@@ -1,0 +1,100 @@
+{
+  "id": "gta2_yujie",
+  "name": "暖金御姐",
+  "voice": "multi_female_shuangkuaisisi_v3_uranus_bigtts",
+  "voiceLabel": "5号 思思",
+  "poster": "poster.jpg",
+  "fps": 25,
+  "clips": {
+    "listen_focus": {
+      "file": "listen_focus.mp4",
+      "label": "专注听话",
+      "duration": 5.0,
+      "loop": true,
+      "frames": 125,
+      "width": 512,
+      "height": 512,
+      "source": "liveportrait"
+    },
+    "idle_daydream": {
+      "file": "idle_daydream.mp4",
+      "label": "无人发呆",
+      "duration": 6.0,
+      "loop": true,
+      "frames": 150,
+      "width": 512,
+      "height": 512,
+      "source": "liveportrait"
+    },
+    "think_glance": {
+      "file": "think_glance.mp4",
+      "label": "思考瞥眼",
+      "duration": 3.0,
+      "loop": false,
+      "frames": 75,
+      "width": 576,
+      "height": 1024,
+      "source": "gflow_omni_1_2_flash"
+    },
+    "expr_nod": {
+      "file": "expr_nod.mp4",
+      "label": "轻点头",
+      "duration": 1.6,
+      "loop": false,
+      "frames": 40,
+      "width": 512,
+      "height": 512,
+      "source": "liveportrait"
+    },
+    "expr_smile": {
+      "file": "expr_smile.mp4",
+      "label": "微笑",
+      "duration": 2.6,
+      "loop": false,
+      "frames": 65,
+      "width": 512,
+      "height": 512,
+      "source": "liveportrait"
+    },
+    "expr_laugh": {
+      "file": "expr_laugh.mp4",
+      "label": "开心大笑",
+      "duration": 3.0,
+      "loop": false,
+      "frames": 75,
+      "width": 576,
+      "height": 1024,
+      "source": "gflow_omni_1_2_flash"
+    },
+    "expr_surprise": {
+      "file": "expr_surprise.mp4",
+      "label": "惊讶挑眉",
+      "duration": 3.0,
+      "loop": false,
+      "frames": 75,
+      "width": 576,
+      "height": 1024,
+      "source": "gflow_omni_1_2_flash"
+    },
+    "expr_eyeroll": {
+      "file": "expr_eyeroll.mp4",
+      "label": "无语白眼",
+      "duration": 3.0,
+      "loop": false,
+      "frames": 75,
+      "width": 576,
+      "height": 1024,
+      "source": "gflow_omni_1_2_flash"
+    },
+    "expr_note_down": {
+      "file": "expr_note_down.mp4",
+      "label": "低头记录",
+      "duration": 4.0,
+      "loop": false,
+      "frames": 100,
+      "width": 576,
+      "height": 1024,
+      "source": "gflow_omni_1_2_flash"
+    }
+  }
+}

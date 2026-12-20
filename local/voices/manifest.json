@@ -1,0 +1,14 @@
+{
+  "female_3_clear": {
+    "wav": "female_3_clear.wav",
+    "ref_text": "你好呀，我是你的随身语音助手。平时不管是查资料、记日程，还是想找个人随口聊两句，你随时叫我就好，不用客气。",
+    "sample_rate": 24000,
+    "duration_s": 10.48
+  },
+  "male_2_warm": {
+    "wav": "male_2_warm.wav",
+    "ref_text": "你好，我是你的随身语音助手。平时不管是查资料、排日程，还是想找个人随口聊两句，随时叫我就行，不用客气。",
+    "sample_rate": 24000,
+    "duration_s": 9.98
+  }
+}

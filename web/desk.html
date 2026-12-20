@@ -1,0 +1,148 @@
+<header class="mast">
+  <div class="identity">
+    <b translate="no">Vivic</b>
+    <span class="sub">本地全双工</span>
+  </div>
+  <nav id="sceneTabs" aria-label="选择场景">
+    <button type="button" data-scene="museum" aria-pressed="true">海船博物馆</button>
+    <button type="button" data-scene="meeting" aria-pressed="false">实时会议纪要</button>
+    <button type="button" data-scene="free" aria-pressed="false">自由对话</button>
+  </nav>
+  <div class="mastRight">
+    <div class="readouts">
+      <span id="privacy">本地运行 · 数据不出设备</span>
+      <span id="liveLatency" title="从检测到停说至浏览器安排首包播放">—&nbsp;ms</span>
+    </div>
+    <button type="button" id="deskSettings" aria-label="连接设置">设置</button>
+  </div>
+</header>
+<main class="workbench" id="desk">
+  <div class="columns">
+    <section class="workspace">
+      <div class="sceneHead">
+        <p class="kioskKicker" aria-hidden="true">Vivic · 智能讲解</p>
+      </div>
+
+      <div class="stageArea">
+        <div class="consoleCard">
+          <div id="consoleMount"></div>
+        </div>
+
+        <div class="voiceAnchor">
+          <div class="voicePills">
+            <button type="button" id="voiceTrigger" aria-haspopup="dialog" aria-expanded="false">
+              <output id="voicePill">小柔</output>
+              <svg aria-hidden="true" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5L6 7.5L9 4.5"/></svg>
+            </button>
+            <button type="button" id="speakerLockBtn" class="smartPill" data-state="idle" aria-pressed="false" style="--fill:0%" title="自然说话录满 5 秒后自动点亮，开启后只响应你的声音">
+              <span class="pillDot" aria-hidden="true"></span>
+              <span id="speakerLockLabel">只听我说</span>
+            </button>
+            <button type="button" id="cloneQuickBtn" class="smartPill" data-state="idle" aria-pressed="false" style="--fill:0%" title="点按开启后自然说话录满 5 秒，准备好自动点亮即可用你的声音对话">
+              <span class="pillDot" aria-hidden="true"></span>
+              <span id="cloneQuickLabel">模仿我</span>
+            </button>
+          </div>
+          <p class="smartPillGuide" id="smartPillGuide" aria-live="polite"></p>
+          <section class="voicesPanel" id="voicePopover" hidden aria-label="播报音色与复刻">
+            <div id="voiceButtons"></div>
+            <div class="cloneRow">
+              <label class="cloneToggle">
+                <span>五秒声音复刻</span>
+                <input id="cloneConsent" type="checkbox" role="switch">
+              </label>
+              <p id="cloneStatus" aria-live="polite">仅在本次本地通话采集，挂断即清除。</p>
+              <button type="button" id="useClone" hidden>使用我的声音</button>
+            </div>
+          </section>
+        </div>
+
+        <section class="dialogue">
+          <div id="deskChat"></div>
+          <div class="prompts"><div id="suggestions"></div></div>
+        </section>
+
+        <div class="playbackBar" id="playbackBar" aria-label="播报快控">
+          <button type="button" class="ctrlBtn" id="deskPause" disabled aria-pressed="false" title="暂停或继续播报">
+            <svg class="icPause" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M5.5 3.5v9M10.5 3.5v9"/></svg>
+            <svg class="icPlay" aria-hidden="true" viewBox="0 0 16 16" fill="currentColor" hidden><path d="M5 3.2l7.6 4.8L5 12.8V3.2z"/></svg>
+            <span id="deskPauseLabel">暂停</span>
+          </button>
+          <span class="ctrlSep" aria-hidden="true"></span>
+          <div class="ctrlGroup" role="group" aria-label="语速调节">
+            <button type="button" class="stepBtn" id="speedDown" disabled aria-label="减慢语速" title="慢一点">−</button>
+            <button type="button" class="valBtn" id="speedVal" disabled title="恢复 1.0×">1.0×</button>
+            <button type="button" class="stepBtn" id="speedUp" disabled aria-label="加快语速" title="快一点">+</button>
+          </div>
+          <span class="ctrlSep" aria-hidden="true"></span>
+          <div class="ctrlGroup" role="group" aria-label="音量调节">
+            <span class="ctrlTag">音量</span>
+            <button type="button" class="stepBtn" id="volDown" disabled aria-label="降低音量" title="小声点">−</button>
+            <span class="valText" id="volVal">0&nbsp;dB</span>
+            <button type="button" class="stepBtn" id="volUp" disabled aria-label="提高音量" title="大声点">+</button>
+          </div>
+        </div>
+        <p class="ctrlHint" id="ctrlToast" aria-live="polite"></p>
+      </div>
+
+      <footer class="localStack" id="localStack" hidden aria-label="本地推理配置">
+        <span class="stackBadge">100% 本地推理</span>
+        <span class="stackSep" aria-hidden="true"></span>
+        <span class="brandItem" id="stackGpuItem" hidden>
+          <img id="stackGpuIcon" alt="" width="15" height="15" hidden>
+          <span id="stackGpu" translate="no"></span>
+        </span>
+        <span class="brandItem" id="stackEngineItem" hidden>
+          <img id="stackEngineIcon" alt="" width="14" height="16" hidden>
+          <span id="stackEngine" translate="no"></span>
+        </span>
+        <span class="brandItem" id="stackLlmItem" hidden>
+          <img id="stackLlmIcon" alt="" width="14" height="14" hidden>
+          <span id="stackLlm" translate="no"></span>
+        </span>
+        <span class="brandItem" id="stackTtsItem" hidden>
+          <img id="stackTtsIcon" alt="" width="14" height="14" hidden>
+          <span id="stackTts" translate="no"></span>
+        </span>
+        <span class="brandItem" id="stackAsrItem" hidden>
+          <img id="stackAsrIcon" alt="" width="14" height="14" hidden>
+          <span id="stackAsr" translate="no"></span>
+        </span>
+      </footer>
+    </section>
+
+    <aside class="material">
+      <figure id="museumPlate">
+        <img src="img/song-ship.jpg" alt="泉州湾宋代海船出土船体" width="1024" height="757">
+        <figcaption><strong>泉州湾宋代海船</strong><span>1974 年后渚港出土 · 摄影 meckleychina · CC BY 2.0</span></figcaption>
+      </figure>
+      <div class="sceneText">
+        <h1 id="sceneTitle">泉州湾宋代海船</h1>
+        <p id="sceneDescription"></p>
+      </div>
+      <section class="meetingTools" id="meetingTools" hidden aria-label="发言人与实时纪要">
+        <div class="meetingToolsHead">
+          <span class="meetingToolsTitle">发言人</span>
+          <div class="meetingToolsRight">
+            <span id="meetingRollingHint" class="rollingHint">边听边整理</span>
+            <button type="button" id="meetingSummarizeBtn" class="miniActionBtn" disabled>立刻整理总结</button>
+          </div>
+        </div>
+        <div id="speakerList" class="speakerList">
+          <p class="speakerEmpty">开麦发言后自动区分说话人，支持听声音填名字。</p>
+        </div>
+      </section>
+      <section class="cardsPanel">
+        <div id="cards" aria-live="polite"><p class="emptyCards">讲解中的数据与要点会出现在这里。</p></div>
+        <div class="cardPager" id="cardPager" hidden>
+          <span id="cardPagerCount">1 / 1</span>
+          <div class="cardPagerBtns">
+            <button type="button" id="cardPrev" aria-label="上一张卡片">‹</button>
+            <button type="button" id="cardNext" aria-label="下一张卡片">›</button>
+          </div>
+        </div>
+      </section>
+    </aside>
+  </div>
+  <p class="kioskFoot" aria-hidden="true">本地运行 · 无云端</p>
+</main>

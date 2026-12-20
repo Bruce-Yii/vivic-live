@@ -1,0 +1,34 @@
+#!/bin/sh
+set -e
+
+# 1. Inspect staged index blobs using Node.js (null-delimited so non-ASCII/spaced paths never break)
+node --input-type=module -e '
+import { execFileSync } from "node:child_process";
+
+const SECRET_RE = /sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY/;
+const raw = execFileSync("git", ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACM"]);
+for (const entry of raw.toString("utf8").split("\0")) {
+  if (!entry || entry.startsWith(".githooks/")) continue;
+  const base = entry.split("/").pop() ?? "";
+  if (base === ".env" || (base.startsWith(".env.") && base !== ".env.example")) {
+    console.error(`pre-commit blocked: refusing to commit environment file ${entry}`);
+    process.exit(1);
+  }
+  let blob;
+  try {
+    blob = execFileSync("git", ["show", `:${entry}`], { maxBuffer: 64 * 1024 * 1024 });
+  } catch {
+    console.error(`pre-commit blocked: failed to read staged blob for ${entry}`);
+    process.exit(1);
+  }
+  if (SECRET_RE.test(blob.toString("latin1"))) {
+    console.error(`pre-commit blocked: possible secret or private key in staged blob ${entry}`);
+    process.exit(1);
+  }
+}
+'
+
+# 2. TypeScript type check when dependencies are installed
+if [ -d node_modules ]; then
+  npm run -s typecheck
+fi

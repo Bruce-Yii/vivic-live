@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#0A0A0C" />
+<title>Vivic 视频通话</title>
+<link rel="icon" href="data:," />
+<link rel="stylesheet" href="video.css" />
+</head>
+<body>
+
+<div class="ambient" aria-hidden="true"></div>
+
+<main class="call-shell" id="callShell">
+  <!-- 对方主画面（576×1024 9:16 竖屏内部分辨率：与 9:16 表情素材 1:1 对齐，512×512 实时口型帧经居中 cover 自动裁切至同一中心 9:16 视窗，互换大小窗时通过 CSS .swapped 变小窗） -->
+  <div class="stage-wrap" id="stageWrap">
+    <canvas id="stage" width="576" height="1024" aria-label="对方视频画面"></canvas>
+  </div>
+
+  <!-- 自己实时画面（默认右上角 9:16 悬浮小窗，点击互换大小窗，拖拽贴角） -->
+  <div class="pip" id="pip" hidden aria-label="我的实时画面，点击可互换大小窗">
+    <video id="pipVideo" class="mirror" muted playsinline autoplay></video>
+  </div>
+
+  <!-- 启动 / 资源异常遮罩 -->
+  <div class="boot" id="boot">
+    <div class="boot-card">
+      <div class="boot-spin" aria-hidden="true"></div>
+      <p class="boot-title" id="bootTitle">正在载入角色</p>
+      <p class="boot-sub" id="bootSub">准备视频通话画面…</p>
+      <button class="btn-ghost" id="bootRetry" hidden type="button">重试</button>
+      <button class="btn-ghost" id="bootDemo" type="button">演示体验</button>
+    </div>
+  </div>
+
+  <!-- 顶部栏：居中计时 + 仅右上角 1 颗设置按钮 -->
+  <header class="topbar" id="topbar">
+    <div class="topbar-spacer" aria-hidden="true"></div>
+    <div class="topbar-center">
+      <span class="dur" id="dur">00:00</span>
+      <span class="state-line" id="stateLine" role="status" aria-live="polite"></span>
+    </div>
+    <div class="topbar-right">
+      <button class="top-icon-btn" id="btnSettings" type="button" aria-label="设置">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3.2"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- 轻盈字幕条 -->
+  <div class="subtitles" id="subtitles">
+    <p class="sub-line" id="subLine"></p>
+  </div>
+
+  <!-- 演示模式表情条（仅 ?demo=1 或设置内点击「进入演示体验」才显示） -->
+  <div class="demo-bar" id="demoBar" hidden>
+    <button class="demo-collapse" id="demoCollapse" type="button" aria-label="收起演示条" aria-expanded="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+    </button>
+    <div class="demo-chips" id="demoChips"></div>
+  </div>
+
+  <!-- 微信同款「更多」白色圆角气泡菜单 -->
+  <div class="more-popover" id="morePopover" role="menu" aria-label="更多操作" hidden>
+    <button class="more-item" id="moreSubs" type="button" role="menuitem">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="5" width="18" height="14" rx="3"/>
+        <path d="M7.5 13.2a2 2 0 1 0 0-2.4M13.5 13.2a2 2 0 1 0 0-2.4"/>
+      </svg>
+      <span id="moreSubsLabel">隐藏字幕</span>
+    </button>
+    <button class="more-item" id="moreRecord" type="button" role="menuitem">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.2" fill="currentColor" stroke="none"/>
+      </svg>
+      <span id="moreRecordLabel">开始本地录屏</span>
+    </button>
+  </div>
+
+  <!-- 底部微信视频通话 2×3 圆形控制矩阵 -->
+  <footer class="controls" id="controls">
+    <div class="ctl-grid">
+      <!-- 上排 1：麦克风 -->
+      <div class="ctl-cell">
+        <button class="wx-btn active" id="btnMic" type="button" aria-label="麦克风已开" aria-pressed="true">
+          <svg class="ic-on" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <rect x="9" y="2.5" width="6" height="11" rx="3"/>
+            <path d="M6.2 10.6a5.8 5.8 0 0 0 11.6 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            <path d="M12 16.4v4.1M9 20.5h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <svg class="ic-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 9V5.5a3 3 0 0 1 5.6-1.5"/><path d="M15 10.5V11a3 3 0 0 1-4.7 2.5"/>
+            <path d="M6.2 10.6a5.8 5.8 0 0 0 9.4 4.6M12 16.4v4.1M9 20.5h6M3.5 3.5l17 17"/>
+          </svg>
+        </button>
+        <span class="ctl-label" id="lblMic">麦克风已开</span>
+      </div>
+
+      <!-- 上排 2：扬声器（输出静音开关） -->
+      <div class="ctl-cell">
+        <button class="wx-btn active" id="btnSpeaker" type="button" aria-label="扬声器已开" aria-pressed="true">
+          <svg class="ic-on" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M4.5 9.2h3.4L13 5v14l-5.1-4.2H4.5a1 1 0 0 1-1-1v-3.6a1 1 0 0 1 1-1z"/>
+            <path d="M16.2 8.7a4.6 4.6 0 0 1 0 6.6M18.8 6.3a8 8 0 0 1 0 11.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <svg class="ic-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4.5 9.2h3.4L13 5v14l-5.1-4.2H4.5a1 1 0 0 1-1-1v-3.6a1 1 0 0 1 1-1z"/>
+            <path d="M16.5 9.5l5 5M21.5 9.5l-5 5"/>
+          </svg>
+        </button>
+        <span class="ctl-label" id="lblSpeaker">扬声器已开</span>
+      </div>
+
+      <!-- 上排 3：摄像头 -->
+      <div class="ctl-cell">
+        <button class="wx-btn active" id="btnCamera" type="button" aria-label="摄像头已开" aria-pressed="true">
+          <svg class="ic-on" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <rect x="3" y="6.5" width="13.2" height="11" rx="2.4"/>
+            <path d="M16.8 10.3l4.2-2.7v8.8l-4.2-2.7z"/>
+          </svg>
+          <svg class="ic-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10.6 6.5h3.2a2.4 2.4 0 0 1 2.4 2.4v3.4M16.2 15.6a2.4 2.4 0 0 1-2.4 1.9H5.4A2.4 2.4 0 0 1 3 15.1V8.9a2.4 2.4 0 0 1 2.4-2.4h.4"/>
+            <path d="M16.8 10.3l4.2-2.7v8.8l-3.4-2.2M3.5 3.5l17 17"/>
+          </svg>
+        </button>
+        <span class="ctl-label" id="lblCamera">摄像头已开</span>
+      </div>
+
+      <!-- 下排 1：更多 -->
+      <div class="ctl-cell">
+        <button class="wx-btn dark" id="btnMore" type="button" aria-label="更多" aria-expanded="false">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <circle cx="6.5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="17.5" cy="12" r="1.8"/>
+          </svg>
+        </button>
+        <span class="ctl-label">更多</span>
+      </div>
+
+      <!-- 下排 2：视频通话 / 挂断 -->
+      <div class="ctl-cell">
+        <button class="wx-btn call-btn accept" id="btnCall" type="button" aria-label="开始视频通话">
+          <svg class="ic-accept" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M6.6 10.8a15.1 15.1 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.25 11.4 11.4 0 0 0 3.6.57 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.57 3.6a1 1 0 0 1-.25 1z"/>
+          </svg>
+          <svg class="ic-hangup" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M3.2 13.7c2.4-2.2 5.5-3.4 8.8-3.4s6.4 1.2 8.8 3.4c.5.5.5 1.3 0 1.8l-1.9 1.9c-.4.4-1.1.5-1.6.1l-2.1-1.6c-.4-.3-.6-.8-.6-1.3v-1.2a10.4 10.4 0 0 0-5.2 0v1.2c0 .5-.2 1-.6 1.3l-2.1 1.6c-.5.4-1.2.3-1.6-.1l-1.9-1.9c-.5-.5-.5-1.3 0-1.8z"/>
+          </svg>
+        </button>
+        <span class="ctl-label" id="lblCall">视频通话</span>
+      </div>
+
+      <!-- 下排 3：翻转摄像头 -->
+      <div class="ctl-cell">
+        <button class="wx-btn dark" id="btnFlip" type="button" aria-label="翻转摄像头">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M17 2.8l2.8 2.7-2.8 2.7"/>
+            <path d="M4.2 11.5V9.8a4.3 4.3 0 0 1 4.3-4.3h11.1"/>
+            <path d="M7 21.2l-2.8-2.7L7 15.8"/>
+            <path d="M19.8 12.5v1.7a4.3 4.3 0 0 1-4.3 4.3H4.4"/>
+          </svg>
+        </button>
+        <span class="ctl-label">翻转摄像头</span>
+      </div>
+    </div>
+  </footer>
+  <!-- 轻提示（定位在通话窗内部，桌面端不遮挡顶部计时） -->
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</main>
+
+<!-- 抽屉遮罩 -->
+<div class="scrim" id="scrim"></div>
+
+<!-- 统一设置抽屉（由右上角唯一设置按钮打开） -->
+<aside class="sheet" id="sheetSettings" role="dialog" aria-label="通话设置" inert>
+  <div class="sheet-grab" aria-hidden="true"></div>
+  <div class="sheet-head">
+    <h2>通话设置</h2>
+    <button class="sheet-close" id="btnCloseSettings" type="button" aria-label="关闭">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M7 7l10 10M17 7 7 17"/></svg>
+    </button>
+  </div>
+  <div class="sheet-body">
+    <section class="block">
+      <h3>角色（含专属音色）</h3>
+      <div class="char-list" id="charList"><p class="muted">角色清单载入中…</p></div>
+      <p class="hint" id="boundVoiceHint">音色与角色绑定，切换角色自动匹配对应声音。</p>
+    </section>
+
+    <section class="block">
+      <h3>画面与声音</h3>
+      <label class="row">
+        <span>小房间声场<small>默认关闭，建议戴耳机开启</small></span>
+        <input type="checkbox" id="optRoom" role="switch" />
+      </label>
+      <label class="row">
+        <span>显示字幕</span>
+        <input type="checkbox" id="optSubs" role="switch" checked />
+      </label>
+      <label class="row">
+        <span>允许 AI 看我的摄像头画面<small>默认关闭；开启后在开摄像头时每秒发 1 帧到服务器内存供 AI 按需查看，不存盘</small></span>
+        <input type="checkbox" id="optVisionUpload" role="switch" />
+      </label>
+      <div class="slider-block">
+        <div class="slider-head">
+          <span>音画同步微调</span>
+          <span class="slider-val" id="avOffsetVal">0 ms</span>
+        </div>
+        <input type="range" id="avOffsetRange" class="range-input" min="-300" max="300" step="20" value="0" />
+        <p class="hint">若感觉画面比声音快，往左调负值；画面慢则往右调正值。</p>
+      </div>
+    </section>
+
+    <section class="block">
+      <h3>本地录屏</h3>
+      <div class="rec-row">
+        <button class="rec-btn" id="btnRecord" type="button">
+          <span class="rec-dot" aria-hidden="true"></span><span id="recLabel">开始录屏</span>
+        </button>
+        <span class="rec-timer" id="recTimer">00:00</span>
+      </div>
+      <label class="field-label">录屏画面
+        <select id="recMode" class="field">
+          <option value="dual">双人同框（AI + 我的小窗）</option>
+          <option value="ai">仅录 AI 画面</option>
+          <option value="self">仅录我的画面</option>
+        </select>
+      </label>
+      <label class="row">
+        <span>同时录入我的麦克风<small>录屏仅存本浏览器，不上传服务器</small></span>
+        <input type="checkbox" id="optRecMic" role="switch" checked />
+      </label>
+      <button class="btn-ghost block-btn" id="btnDownloadRec" hidden type="button">下载刚才的录屏</button>
+    </section>
+
+    <section class="block">
+      <h3>实时连接与演示</h3>
+      <label class="field-label">服务地址
+        <input type="text" id="endpointInput" class="field" spellcheck="false" autocomplete="off" />
+      </label>
+      <label class="field-label">访问密钥
+        <input type="password" id="keyInput" class="field" placeholder="本机调试可留空" autocomplete="off" />
+      </label>
+      <button class="btn-ghost block-btn" id="btnDemoMode" type="button">进入表情演示条</button>
+      <p class="hint" id="connHint">默认连接同源 /v1/realtime，可在地址栏用 ?endpoint= 指定。</p>
+    </section>
+  </div>
+</aside>
+
+<script type="module" src="video.js"></script>
+</body>
+</html>

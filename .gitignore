@@ -1,0 +1,11 @@
+node_modules
+.env
+.env.*
+!.env.example
+*.log
+recordings/
+data/
+logs/
+__pycache__/
+*.py[cod]
+.DS_Store
