@@ -19,8 +19,9 @@ export type LlmToolMode = 'native' | 'auto' | 'prompt' | 'off';
 export type LlmToolFallback = 'prompt' | 'off';
 export type SpeculativeMode = 'off' | 'prefill' | 'gated';
 
-const TTS_PROVIDERS = ['volc', 'deepseek', 'local'] as const;
-export const ASR_PROVIDERS = [...TTS_PROVIDERS, 'bailian'] as const;
+const SPEECH_PROVIDERS = ['volc', 'deepseek', 'local'] as const;
+const TTS_PROVIDERS = [...SPEECH_PROVIDERS, 'stepfun'] as const;
+export const ASR_PROVIDERS = [...SPEECH_PROVIDERS, 'bailian'] as const;
 export type AsrProvider = typeof ASR_PROVIDERS[number];
 
 export interface LlmProfileSpec {
@@ -102,7 +103,10 @@ export interface Config {
     endWindowMs: number;
   };
   tts: {
-    provider: 'volc' | 'deepseek' | 'local';
+    provider: typeof TTS_PROVIDERS[number];
+    streaming?: boolean;
+    earlyTts?: boolean;
+    trace?: boolean;
     /** local provider: http URL of local/tts_server.py */
     localUrl: string;
     apiKey: string;
@@ -468,9 +472,9 @@ export function loadConfig(env = process.env): Config {
   // A session can select Bailian even when the server defaults to another recogniser.
   let bailian = asrProvider === 'bailian' ? resolveBailian() : undefined;
   if (bailian && !bailian.apiKey) throw new Error(BAILIAN_KEY_ERROR);
-  const rawTtsUrl = env.VOLC_TTS_URL?.trim();
-  const rawTtsModel = env.VOLC_TTS_MODEL_ID?.trim();
-  const rawTtsResource = env.VOLC_TTS_RESOURCE_ID?.trim();
+  const rawTtsUrl = ttsProvider === 'stepfun' ? undefined : env.VOLC_TTS_URL?.trim();
+  const rawTtsModel = ttsProvider === 'stepfun' ? undefined : env.VOLC_TTS_MODEL_ID?.trim();
+  const rawTtsResource = ttsProvider === 'stepfun' ? undefined : env.VOLC_TTS_RESOURCE_ID?.trim();
   if (rawTtsModel && rawTtsResource && isLegacyVolcResource(rawTtsModel) !== isLegacyVolcResource(rawTtsResource)) {
     throw new Error(`VOLC_TTS_MODEL_ID (${rawTtsModel}) 与 VOLC_TTS_RESOURCE_ID (${rawTtsResource}) 版本冲突`);
   }
@@ -532,11 +536,14 @@ export function loadConfig(env = process.env): Config {
     },
     tts: {
       provider: ttsProvider,
+      streaming: parseBool(env.LIVE_STREAMING_VOICE, false),
+      earlyTts: parseBool(env.LIVE_EARLY_TTS, false),
+      trace: parseBool(env.LIVE_VOICE_TIMING, false),
       localUrl: localTtsUrl,
-      apiKey: spec.offline ? '' : (env.VOLC_TTS_API_KEY || volcKey),
-      resourceId: ttsResourceId,
-      url: ttsUrl,
-      defaultSpeaker: configuredSpeaker || (ttsProvider === 'deepseek' ? 'stella' : ttsProvider === 'local' ? '0' : defaultVolcSpeaker),
+      apiKey: spec.offline ? '' : ttsProvider === 'stepfun' ? env.STEPFUN_API_KEY?.trim() || '' : (env.VOLC_TTS_API_KEY || volcKey),
+      resourceId: ttsProvider === 'stepfun' ? 'stepaudio-3-tts' : ttsResourceId,
+      url: ttsProvider === 'stepfun' ? 'wss://api.stepfun.com/v1/realtime/audio?model=stepaudio-3-tts' : ttsUrl,
+      defaultSpeaker: configuredSpeaker || (ttsProvider === 'stepfun' ? 'jingdiannvsheng' : ttsProvider === 'deepseek' ? 'stella' : ttsProvider === 'local' ? '0' : defaultVolcSpeaker),
     },
     deepseek: { apiKey: dsKey, baseUrl: spec.offline ? '' : (env.DEEPSEEK_TOOLS_BASE_URL || 'https://api.deepseek.com').replace(/\/+$/, '') },
     get bailian() { return bailian ??= resolveBailian(); },

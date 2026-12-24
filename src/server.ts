@@ -26,6 +26,7 @@ import { Trials, TRIAL_SECONDS } from './trial.ts';
 const cfg = loadConfig();
 const required: [string, string][] = [];
 if (cfg.asr.provider === 'volc') required.push(['VOLC ASR key', cfg.asr.apiKey]);
+if (cfg.tts.provider === 'stepfun') required.push(['STEPFUN_API_KEY', cfg.tts.apiKey]);
 if (cfg.tts.provider === 'volc') required.push(['VOLC TTS key', cfg.tts.apiKey]);
 if (!cfg.llm.allowKeyless) required.push(['LLM key', cfg.llm.apiKey]);
 for (const [name, value] of required) {

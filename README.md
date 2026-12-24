@@ -206,6 +206,30 @@ node src/admin.ts keys disable <tenant_id>    # Revoke access immediately
 node src/admin.ts usage [tenant_id]           # Inspect metered usage
 ```
 
+### Optional streaming voice and StepAudio 3
+
+Keep the DeepSeek and Volcengine keys above and set `STEPFUN_API_KEY` in the server environment. This example uses a fixed [StepAudio WebSocket voice](https://platform.stepfun.com/docs/zh/api-reference/audio/ws-audio). To use streaming controls with Volcengine instead, keep `LIVE_TTS_PROVIDER=volc` and omit the StepAudio speaker and key.
+
+```env
+LIVE_LLM_PROFILE=deepseek
+LIVE_LLM_MODEL=deepseek-flash
+LIVE_LLM_EXTRA_BODY={"thinking":{"type":"disabled"}}
+LIVE_ASR_PROVIDER=volc
+LIVE_ASR_END_WINDOW_MS=500
+LIVE_TTS_PROVIDER=stepfun
+LIVE_TTS_SPEAKER=jingdiannvsheng
+LIVE_STREAMING_VOICE=1
+LIVE_SPECULATIVE_MODE=gated
+LIVE_SPECULATIVE_STABLE_MS=200
+LIVE_SPECULATIVE_MAX_ATTEMPTS=3
+LIVE_EARLY_TTS=0
+```
+
+- **Playback.** Full sessions with the server avatar feature off can opt in. The web console negotiates `audio_hold: true` via `media.configure` when advertised in `session_attached`. Custom clients should opt in only if they can freeze queued audio for the matching `run_id` on `response.audio.hold`, resume at the same sample on `response.audio.release`, and discard it on `response.audio.stop`. Keep capturing the mic. Acknowledge chunks only after playback. Other clients retain a short server-side lead in streaming mode.
+- **Latency and cost.** Streaming overlaps the StepAudio handshake with speech recognition and keeps at most one idle socket per session. A small playback reserve can delay the first packet when synthesis stalls. Set `LIVE_EARLY_TTS=1` to additionally send one draft clause per eligible gated attempt to TTS before the ASR final. Discarded clauses can incur charges. Only a promoted draft with matching text, voice and output settings can reuse its audio. This option defaults off.
+- **Diagnostics.** `LIVE_VOICE_TIMING=1` adds bounded numeric timing data and reason codes to usage logs. Compare `stepTimings[].waitMs` (waiting for a ready socket), `afterTextMs` (text to first audio), `maxGapMs` and `endWaitMs`. Compare `earlyTtsAttempts` with `earlyTtsHits` to check waste. The StepAudio estimate assumes CNY 95 per million weighted characters and includes discarded previews. Check your provider invoice for actual charges.
+- **Compatibility.** StepAudio uses a fixed server voice without live voice, speed or volume changes. Its native 24 kHz PCM is converted to the negotiated output rate. The default provider and speculative settings are unchanged.
+
 ---
 
 ## Local GPU Deployment (Air-Gapped Offline & Colab Quick-Boot)

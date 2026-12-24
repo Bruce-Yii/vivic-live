@@ -5,8 +5,8 @@
  * Full-duplex behaviour:
  *  - The mic stream always flows into ASR and a local VAD, including while the
  *    assistant talks, so the user can barge in.
- *  - Downlink audio is paced ~LEAD_MS ahead of the listener. On VAD onset during
- *    playback we stop feeding new audio (soft pause within LEAD_MS); the first
+ *  - Downlink audio is paced ahead of the listener. On VAD onset during
+ *    playback we stop feeding new audio (soft pause within the negotiated lead); the first
  *    ASR partial then decides: real barge-in -> response.audio.stop, backchannel
  *    or self-echo -> resume.
  *  - Run lifecycle: thinking -> speaking -> draining (all audio sent, waiting for
@@ -18,6 +18,8 @@
  *    long tasks become session.delegation.created while the conversation goes on.
  */
 import { randomUUID, createHash } from 'node:crypto';
+import { StepTts, stepBillingChars, type StepTiming } from './providers/stepTts.ts';
+import { setTimeout as waitForContinuation } from 'node:timers/promises';
 import { readFileSync } from 'node:fs';
 import { appendFile, mkdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
@@ -139,6 +141,10 @@ interface Run {
   manualPaused?: boolean;
   pausedAt?: number;
   holdTimer?: NodeJS.Timeout;
+  checkOnsetUntil?: number;
+  heldSince?: number;
+  clientHold?: boolean;
+  frozenAt?: number;
   chunkSeq: number;
   chunks: Map<string, number>; // chunk_id -> ms, unacknowledged
   ackedMs: number;
@@ -159,6 +165,11 @@ interface Run {
   holdForVoice?: boolean;
   minutesCard?: boolean;
   speculativeKind?: 'prefill' | 'hit';
+  earlySpeech?: EarlySpeech;
+  notBefore?: number;
+  continuationWaitMs?: number;
+  earlyTtsLeadMs?: number;
+  earlyPcmLeadMs?: number;
   fastControl?: boolean;
   ephemeralMemory?: boolean;
   failed?: boolean;
@@ -177,7 +188,27 @@ interface Run {
   avatarCharacter?: string;
 }
 
+interface PreviewTrace {
+  ms: number; attempt: number; basisLength: number; quiet: number; partialAge: number;
+  behind: number | null; draftAge: number; risk: string; result: string;
+  chars?: number; elapsed?: number; firstByte?: number; finalMatch?: boolean;
+}
+
+interface EarlySpeech {
+  trace?: PreviewTrace;
+  key: string;
+  started: number;
+  chars: number;
+  first: Promise<{ pcm: Buffer; at: number } | undefined>;
+  stream: AsyncGenerator<Buffer>;
+  stop: () => void;
+  expiry: NodeJS.Timeout;
+  signal: AbortSignal;
+}
+
 interface SpeculativeRun {
+  previewTrace?: PreviewTrace;
+  earlySpeech?: EarlySpeech;
   id: string;
   mode: 'prefill' | 'gated';
   basisText: string;
@@ -199,6 +230,9 @@ interface SpeculativeRun {
 }
 
 interface FirstPacketTiming {
+  continuationWaitMs?: number;
+  earlyTtsLeadMs?: number;
+  earlyPcmLeadMs?: number;
   run_id: string;
   turn_id: string;
   asrFinalToLlmFirstTokenMs?: number;
@@ -245,8 +279,6 @@ interface PendingFarewell {
   sawNonInterruptFinal?: boolean;
 }
 
-const LEAD_MS = 500;
-const CHUNK_MS = 100;
 const HOLD_MS = 1200;
 const MANUAL_PAUSE_MAX_MS = 60_000; // upper bound so manual pause can never hang a session forever
 const FAREWELL_ASR_WAIT_MS = 4000;
@@ -472,6 +504,7 @@ export class RealtimeSession {
   private volumeDb = 0;
   private speed = 1;
   private outputRate = 48000;
+  private clientHold = false;
   private playbackMode: 'client' | 'server' = 'client';
   private tagged = false;
   private micEnabled = true;
@@ -518,7 +551,15 @@ export class RealtimeSession {
   private asrStartedAt = 0;
   private recentAudio: Buffer[] = [];
   private recentAudioBytes = 0;
-  private vad = createVad({ threshold: 0.02, onsetMs: 120, hangoverMs: 400 });
+  private readonly streaming: boolean;
+  private readonly traceSpeech: boolean;
+  private readonly stepTts?: StepTts;
+  private readonly stepTimings: StepTiming[] = [];
+  private readonly vad: ReturnType<typeof createVad>;
+  private get earlyTts() {
+    return this.streaming && !!this.cfg.tts.earlyTts && this.speculativeMode === 'gated';
+  }
+  private get chunkMs() { return this.streaming ? 60 : 100; }
   private readonly noiseTracker = createNoiseFloorTracker();
   private userSpeaking = false;
   private speechStartedAt = 0;
@@ -542,6 +583,16 @@ export class RealtimeSession {
   private speculativeTimer?: NodeJS.Timeout;
   private speculative: SpeculativeRun | null = null;
   private speculativeAttempts = 0;
+  private lastDraftVoiceAt = -1;
+  private voicedAudioMs = 0;
+  private partialEndMs = 0;
+  private readonly previews: PreviewTrace[] = [];
+  private readonly audioTrace: { ms: number; kind: string; pos?: number; end?: number; n?: number }[] = [];
+  private traceAudio(kind: string, end?: number, n?: number) {
+    if (this.traceSpeech && this.audioTrace.length < 1800) this.audioTrace.push({ ms: Date.now(), kind, pos: this.asr?.audioMs, end, n });
+  }
+  private lastSpeechWarmup = 0;
+  private lastSilentAt = 0;
   private lastPrefillBasisNorm = '';
   private contextEpoch = 0;
   private pausedResume: { text: string; at: number; sourceRunId: string } | null = null;
@@ -587,6 +638,7 @@ export class RealtimeSession {
   private usage = {
     llmPrompt: 0, llmCached: 0, llmCompletion: 0, ttsChars: 0, ttsBillingDeepSeek: 0, asrMs: 0, turns: 0, interrupts: 0,
     preheatLlmPrompt: 0, speculativeLlmPrompt: 0, speculativeAttempts: 0, speculativeHits: 0, speculativeDiscarded: 0,
+    earlyTtsAttempts: 0, earlyTtsHits: 0, earlyTtsChars: 0, earlyTtsUsedChars: 0,
     fastControls: 0, visionCalls: 0, ignoredFinals: 0,
   };
   private latencies: number[] = [];
@@ -634,6 +686,13 @@ export class RealtimeSession {
     this.user = deps.user;
     this.store = deps.store;
     this.mode = deps.mode ?? (deps.voiceOnly ? 'website_trial' : 'full');
+    this.streaming = !!cfg.tts.streaming && this.mode === 'full' && !cfg.avatar.enabled &&
+      (cfg.tts.provider === 'volc' || cfg.tts.provider === 'stepfun');
+    this.traceSpeech = !!cfg.tts.trace && this.mode === 'full';
+    this.vad = createVad({ threshold: 0.02, onsetMs: this.streaming ? 80 : 120, hangoverMs: 400 });
+    if (cfg.tts.provider === 'stepfun') {
+      this.stepTts = new StepTts(cfg.tts, this.sessionAbort.signal, this.traceSpeech ? this.stepTimings : undefined);
+    }
     const store = deps.store;
     this.keyActive = deps.keyActive ?? (this.mode === 'full' && store && this.tenant.startsWith('ten_')
       ? () => store.isKeyActive(this.tenant) : undefined);
@@ -756,6 +815,7 @@ export class RealtimeSession {
       case 'attach_session': return this.attach(msg);
       case 'session.update': return this.sessionUpdate(msg.session);
       case 'change_voice': {
+        if (this.stepTts) return this.error('invalid_public_request', '当前会话使用服务端配置的阶跃音色');
         if (this.avatarEnabled) return this.error('invalid_public_request', '数字人模式下音色与角色绑定，不可单独修改');
         if (typeof msg.voice_name !== 'string' || !msg.voice_name || msg.voice_name.length > 128) return this.error('invalid_public_request', 'voice_name 无效');
         if (this.mode !== 'full' && (this.cfg.tts.provider !== 'volc' || !voiceById(msg.voice_name))) return this.error('invalid_public_request', '当前会话不支持这个音色');
@@ -874,7 +934,10 @@ export class RealtimeSession {
     // filtering single-frame clicks while keeping soft close speech responsive.
     if (energy >= 0.020) {
       this.consecutiveLoudFrames += frameUnits;
-      if (this.consecutiveLoudFrames >= 2) this.lastLoudAt = nowMs;
+      if (this.consecutiveLoudFrames >= 2) {
+        this.lastLoudAt = nowMs;
+        this.voicedAudioMs = this.asr?.audioMs ?? 0;
+      }
     } else {
       this.consecutiveLoudFrames = 0;
     }
@@ -901,6 +964,17 @@ export class RealtimeSession {
       this.onSpeechStart();
     } else if (event === 'end') {
       this.onSpeechStop();
+    } else if (this.streaming && this.userSpeaking && this.current?.checkOnsetUntil &&
+               nowMs <= this.current.checkOnsetUntil && this.lastBargeVoiceAt === nowMs) {
+      // The VAD and the three stronger voice frames can finish in either order.
+      // Use the existing acoustic counters. Never cancel on energy alone.
+      const run = this.current;
+      run.checkOnsetUntil = undefined;
+      if (!run.held && (run.phase === 'speaking' || (run.clientHold && run.phase === 'draining')) && !run.avatarEnabled &&
+          !(!this.meeting && this.speakerLockEnabled && this.primarySpeakerReady)) {
+        this.traceAudio('late_voice');
+        this.hold(run);
+      }
     }
     if (this.userSpeaking && collect) {
       if (assistantAudible) this.utteranceContaminated = true;
@@ -1062,11 +1136,14 @@ export class RealtimeSession {
     this.startAsr(false);
     if (this.closed) return;
     if (this.cfg.tts.provider === 'volc' && this.outputVoice !== 'off') void warmTts(this.cfg.tts, this.sessionAbort.signal);
+    this.prepareVoiceSocket();
     if (this.mode === 'full' && this.cloudPreheat && !this.localOnly) void this.preheatPrompt();
     const localStack = this.localOnly ? this.describeLocalStack() : undefined;
     this.emit('session_attached', {
       session_id: this.id, memory_scope: this.memoryScope, delegation: this.delegation,
       asr_provider: this.asrProvider, local_only: this.localOnly,
+      ...(this.stepTts && { tts_provider: 'stepfun' }),
+      ...(this.streaming && { audio_hold: true }),
       ...(localStack ? { local_stack: localStack } : {}),
       ...this.avatarAttachedInfo(true),
     });
@@ -1356,11 +1433,13 @@ export class RealtimeSession {
     else if (out.format && out.format !== 'pcm16') error = `output_audio.format ${out.format} not supported`;
     else if (out.sample_rate !== undefined && ![48000, 24000, 16000].includes(out.sample_rate)) error = 'output_audio.sample_rate must be 48000, 24000 or 16000';
     else if (msg.input_audio?.format && msg.input_audio.format !== 'pcm16') error = `input_audio.format ${msg.input_audio.format} not supported`;
+    else if (this.streaming && msg.audio_hold !== undefined && typeof msg.audio_hold !== 'boolean') error = 'audio_hold must be a boolean';
     else if (msg.playback && !['client', 'server'].includes(msg.playback)) error = 'playback must be client or server';
     if (!error) {
       // Takes effect from the next response; audio already queued keeps its own rate.
       if (out.sample_rate) this.outputRate = out.sample_rate;
       if (msg.playback) this.playbackMode = msg.playback;
+      if (msg.audio_hold !== undefined) this.clientHold = this.streaming && msg.audio_hold === true;
     }
     this.emit('media.configured', {
       profile: this.outputRate !== 48000 ? 'custom' : 'standard',
@@ -1368,6 +1447,7 @@ export class RealtimeSession {
       input_audio: { format: 'pcm16', sample_rate: 16000, channels: 1, framing: 's16le' },
       video: { max_long_side: 512, jpeg_quality: 0.75, interval_ms: 1000 },
       playback: this.playbackMode,
+      ...(this.streaming && { audio_hold: this.clientHold && this.playbackMode === 'client' }),
       available: { output_audio: ['pcm16'], input_audio: ['pcm16'], profiles: ['standard'] },
       error,
     });
@@ -1378,7 +1458,7 @@ export class RealtimeSession {
   }
 
   private outputControlSupported(): boolean {
-    if (this.cfg.tts.provider === 'deepseek') return false;
+    if (this.stepTts || this.cfg.tts.provider === 'deepseek') return false;
     if (this.cfg.tts.provider !== 'local' && DEEPSEEK_VOICES.includes(this.speaker)) return false;
     return true;
   }
@@ -1599,6 +1679,8 @@ export class RealtimeSession {
     this.asr = asr;
     if (this.onMeter) asr.on('meter', () => { if (!this.closed) this.onMeter?.(); });
     this.asrStartedAt = Date.now();
+    this.voicedAudioMs = this.partialEndMs = 0;
+    if (this.traceSpeech) asr.on('meter', () => this.traceAudio('packet'));
     asr.on('utterance', (u: AsrUtterance) => { this.asrFailures = 0; this.onUtterance(u); });
     asr.on('control', (ev: any) => { this.onAsrControl(ev); });
     asr.on('error', (err: Error) => console.error(`[${this.id}] asr error: ${err.message}`));
@@ -1627,9 +1709,14 @@ export class RealtimeSession {
     this.userSpeaking = true;
     this.speechStartedAt = Date.now();
     this.lastLoudAt = this.speechStartedAt;
+    this.voicedAudioMs = this.asr?.audioMs ?? 0;
+    this.partialEndMs = 0;
+    this.traceAudio('start');
+    if (!this.current) this.prepareVoiceSocket();
     this.lastBargeTriggerAt = this.speechStartedAt;
     // User resumed speaking: cancel any in-flight speculative draft so stale partials never leak.
     this.cancelSpeculative('speech_resumed', true);
+    if (this.streaming) this.lastPartialText = '';
     this.abortMeetingBackground();
     this.cancelAvatarThinkGlance();
     this.emitAvatarState('listen_focus');
@@ -1641,13 +1728,25 @@ export class RealtimeSession {
     if (!lockActive && run && (run.phase === 'speaking' || run.phase === 'draining')
       && Date.now() - this.lastBargeVoiceAt <= 300) {
       this.hold(run);
+    } else if (this.streaming && !lockActive && (run?.phase === 'speaking' || (run?.clientHold && run.phase === 'draining')) && !run.avatarEnabled && !run.held) {
+      run.checkOnsetUntil = this.speechStartedAt + 300;
+      this.traceAudio('weak_onset');
     }
     if (this.pendingFarewell) this.pauseFarewellForSpeech();
+  }
+
+  private prepareVoiceSocket() {
+    if (this.streaming && !this.closed && this.outputVoice === 'full') this.stepTts?.warm();
   }
 
   private onSpeechStop() {
     this.userSpeaking = false;
     this.lastSpeechStoppedAt = Date.now();
+    this.traceAudio('stop');
+    // Overlap TLS and the provider handshake with ASR finalization, even if no
+    // speculative text survives. This never submits a second copy of the text.
+    this.prepareVoiceSocket();
+    if (this.current) this.current.checkOnsetUntil = undefined;
     this.emit('input.speech.stopped', {});
     this.holdFarewellAfterSpeechStop();
     if (this.lastPartialText && !this.speculative) {
@@ -1669,21 +1768,58 @@ export class RealtimeSession {
       return;
     }
     run.held = true;
+    run.checkOnsetUntil = undefined;
+    run.heldSince = Date.now();
+    if (run.clientHold && run.sentMs && !manual) {
+      // A held client cannot send playback.completed until it resumes.
+      clearTimeout(run.drainTimer);
+      run.frozenAt = run.heldSince;
+      this.emit('response.audio.hold', { run_id: run.id, turn_id: run.turnId });
+    }
+    this.traceAudio(manual ? 'manual_hold' : 'hold');
     clearTimeout(run.holdTimer);
     run.holdTimer = manual
       ? setTimeout(() => { if (run.manualPaused && run.phase !== 'done') this.stopRun(run, 'pause_timeout'); }, MANUAL_PAUSE_MAX_MS)
-      : setTimeout(() => { if (!run.manualPaused) this.release(run); }, HOLD_MS);
+      : setTimeout(() => this.expireVoiceHold(run), HOLD_MS);
+  }
+
+  private expireVoiceHold(run: Run) {
+    if (this.closed || this.current !== run || run.phase === 'done' || !run.held || run.manualPaused) return;
+    const now = Date.now();
+    const since = run.heldSince ?? now - HOLD_MS;
+    const remaining = 2 * HOLD_MS - (now - since);
+    // Do not restart old audio in the middle of a fresh utterance. A final,
+    // echo, manual pause or confirmed interruption still wins immediately.
+    if (this.streaming && !run.avatarEnabled && run.sentMs > 0 && remaining > 0 &&
+        this.userSpeaking && (now - this.lastBargeVoiceAt <= 300 ||
+          (run.clientHold && this.lastPartialAt > since && now - this.lastPartialAt < 500)) &&
+        ((this.lastPartialAt > since && now - this.lastPartialAt < 750) || this.speechStartedAt > since)) {
+      this.traceAudio('hold_extended');
+      run.holdTimer = setTimeout(() => this.expireVoiceHold(run), Math.min(remaining, 150));
+      return;
+    }
+    this.traceAudio('hold_timeout');
+    this.release(run);
   }
 
   private release(run: Run, clearManual = false) {
+    run.checkOnsetUntil = undefined;
     if (run.manualPaused && !clearManual) return;
     if (clearManual && run.manualPaused) {
-      if (run.playBase > 0 && run.pausedAt) run.playBase += Math.max(0, Date.now() - run.pausedAt);
+      if (run.playBase > 0 && run.pausedAt && run.frozenAt === undefined) run.playBase += Math.max(0, Date.now() - run.pausedAt);
       run.manualPaused = false;
       run.pausedAt = undefined;
     }
     if (!run.held) return;
+    this.traceAudio('release');
+    if (run.frozenAt !== undefined) {
+      if (run.playBase) run.playBase += Math.max(0, Date.now() - run.frozenAt);
+      run.frozenAt = undefined;
+      this.emit('response.audio.release', { run_id: run.id, turn_id: run.turnId });
+      if (run.phase === 'draining') this.armDrainTimeout(run);
+    }
     run.held = false;
+    run.heldSince = undefined;
     clearTimeout(run.holdTimer);
     run.holdTimer = undefined;
     if (run.phase !== 'done') this.schedulePump(run, 0);
@@ -1737,6 +1873,8 @@ export class RealtimeSession {
       }
       if (this.pendingFarewell) this.pendingFarewell.sawNonInterruptFinal = false;
       this.lastPartialAt = Date.now();
+      this.partialEndMs = u.endMs;
+      this.traceAudio('partial', u.endMs, text.length);
       this.emit('input.transcript.updated', { text });
       if (run) {
         // When "只听我说" is active, NEVER interrupt an in-flight reply (thinking OR speaking) until
@@ -1776,6 +1914,8 @@ export class RealtimeSession {
       return;
     }
     // Final utterance.
+    this.partialEndMs = 0;
+    this.traceAudio('final', u.endMs, text.length);
     const finalAt = Date.now();
     const acoustic = this.noiseTracker.snapshot();
     this.noiseTracker.resetUtterance();
@@ -2186,6 +2326,7 @@ export class RealtimeSession {
     if (!spec) return;
     this.speculative = null;
     if (countDiscard && spec.mode === 'gated') this.usage.speculativeDiscarded++;
+    this.traceAudio(reason);
     spec.abort.abort(reason);
     spec.onUpdate?.();
   }
@@ -2205,7 +2346,7 @@ export class RealtimeSession {
     if (!norm) return;
     if (!immediate && norm === normalize(this.lastPartialText)) return;
     this.lastPartialText = partial;
-    // Partial changed: cancel any outdated speculative draft immediately.
+    // A partial never authorizes audio or tools. Only consumeSpeculative may promote it.
     if (this.speculative && this.speculative.basisNorm !== norm) {
       this.cancelSpeculative('partial_changed', true);
     }
@@ -2216,28 +2357,115 @@ export class RealtimeSession {
     if (this.speculativeAttempts >= this.speculativeMaxAttempts) return;
     const captured = partial;
     const capturedNorm = norm;
+    const overlap = this.streaming && this.speculativeMode === 'gated';
+    const freshDraft = this.earlyTts && this.sawMicAudio;
+    const capturedVoiceAt = this.lastLoudAt;
+    const lastSlot = this.speculativeAttempts === this.speculativeMaxAttempts - 1;
+    // Keep the final attempt for a new stretch of speech rather than consuming
+    // it on a second correction in the same pause. Final input always runs.
+    if (freshDraft && lastSlot && this.lastDraftVoiceAt === this.lastLoudAt) return;
+    const quietMs = overlap && lastSlot ? Math.max(300, this.speculativeStableMs) : this.speculativeStableMs;
     const arm = (delayMs: number) => {
       this.speculativeTimer = setTimeout(() => {
         this.speculativeTimer = undefined;
         if (this.closed || this.current || this.meeting || this.pendingFarewell) return;
         if (this.speculativeMode === 'gated' && !this.canStartGatedSpeculation()) return;
         if (normalize(this.lastPartialText) !== capturedNorm) return;
+        if (freshDraft && this.userSpeaking && this.lastLoudAt > capturedVoiceAt) return;
         // Avoid firing mid-syllable while active speech energy is still arriving; wait for real pause silence.
         if (this.userSpeaking && this.lastLoudAt > 0) {
           const quietFor = Date.now() - this.lastLoudAt;
-          if (quietFor < this.speculativeStableMs) {
-            arm(Math.max(40, this.speculativeStableMs - quietFor));
+          if (quietFor < quietMs) {
+            arm(Math.max(40, quietMs - quietFor));
             return;
           }
         }
         void this.launchSpeculative(captured, capturedNorm);
       }, delayMs);
     };
-    if (immediate && !this.userSpeaking) {
+    if (freshDraft) {
+      // A draft made from a stale pre-pause partial can spend the whole turn
+      // budget before ASR catches up. Only use a fresh post-voice update early.
+      // If there is none, onSpeechStop re-enters here with the latest text.
+      // VAD and ASR endpointing still use their original windows.
+      if (this.userSpeaking && this.lastPartialAt - this.lastLoudAt < 80) return;
+      arm(immediate ? 45 : 15);
+    } else if (immediate && !this.userSpeaking) {
       void this.launchSpeculative(captured, capturedNorm);
     } else {
-      arm(this.speculativeStableMs);
+      // Count silence already observed while the ASR result was in transit.
+      arm(overlap && this.sawMicAudio ? 35 : this.speculativeStableMs);
     }
+  }
+
+  private speechKey(text: string, rate: number) {
+    return JSON.stringify([text, rate, this.speaker, this.speechRate, this.loudnessRate, this.volumeDb, this.styleInstruct]);
+  }
+
+  // Pull one packet from the real provider. Leave its async generator suspended
+  // until the normal, confirmed response asks for this exact segment and voice.
+  private primeSpeech(spec: SpeculativeRun, text: string, parent: AbortSignal) {
+    if (parent.aborted || this.closed || this.speculative !== spec || spec.epoch !== this.contextEpoch ||
+        this.current || this.avatarEnabled || this.outputVoice !== 'full' || !this.checkAccess() ||
+        (!this.stepTts && (this.cfg.tts.provider !== 'volc' || DEEPSEEK_VOICES.includes(this.speaker)))) return;
+    // Only the optional paid audio preview can be skipped. Keep the LLM draft,
+    // socket preheat, ASR endpoint and normal confirmed synthesis untouched.
+    const now = Date.now();
+    const behind = this.asrProvider === 'volc' && this.partialEndMs > 0 && this.voicedAudioMs > 0
+      ? this.voicedAudioMs - this.partialEndMs : null;
+    const risk = !this.sawMicAudio ? '' :
+      this.lastDraftVoiceAt >= 0 && this.lastLoudAt > this.lastDraftVoiceAt ? 'continued' :
+      behind !== null && behind >= 200 ? 'uncovered' : '';
+    const skip = !!risk;
+    const trace: PreviewTrace | undefined = this.traceSpeech && this.previews.length < 160 ? {
+      ms: now, attempt: this.speculativeAttempts, basisLength: spec.basisNorm.length, quiet: now - this.lastLoudAt,
+      partialAge: now - this.lastPartialAt, behind, draftAge: now - spec.startedAt,
+      risk, result: skip ? 'skipped' : 'pending',
+    } : undefined;
+    if (trace) {
+      this.previews.push(trace);
+      spec.previewTrace = trace;
+      parent.addEventListener('abort', () => {
+        if (trace.result !== 'used') {
+          trace.elapsed = Date.now() - now;
+          if (trace.result === 'pending') trace.result = typeof parent.reason === 'string' ? parent.reason : 'aborted';
+          if (skip) trace.result = 'skipped_' + (typeof parent.reason === 'string' ? parent.reason : 'aborted');
+        }
+      }, { once: true });
+    }
+    if (skip) return;
+    const ctl = new AbortController();
+    const signal = AbortSignal.any([parent, ctl.signal]);
+    const request = { text, speaker: this.speaker, sampleRate: this.outputRate,
+      speechRate: this.speechRate, loudnessRate: this.loudnessRate, signal };
+    const started = Date.now();
+    const stream = this.stepTts?.synthesize(request) ?? synthesize(this.cfg.tts, request);
+    const stop = () => ctl.abort();
+    const expiry = setTimeout(stop, 2500);
+    expiry.unref();
+    signal.addEventListener('abort', () => {
+      clearTimeout(expiry);
+      void stream.return(undefined).catch(() => {});
+    }, { once: true });
+    const first = stream.next().then(r => r.done || signal.aborted ? undefined : { pcm: r.value, at: Date.now() })
+      .catch(() => undefined);
+    const chars = this.stepTts ? stepBillingChars(text) : volcTtsBillingChars(text, isLegacyVolcTts(this.cfg.tts));
+    if (trace) {
+      trace.chars = chars;
+      void first.then(pcm => { if (pcm) trace.firstByte = pcm.at - started; });
+      ctl.signal.addEventListener('abort', () => {
+        if (trace.result === 'pending') {
+          trace.result = 'stopped';
+          trace.elapsed = Date.now() - started;
+        }
+      }, { once: true });
+    }
+    spec.earlySpeech = { trace, key: this.speechKey(text, this.outputRate), started, first, stream, stop, expiry, chars, signal };
+    signal.addEventListener('abort', () => { spec.earlySpeech = undefined; }, { once: true });
+    this.usage.earlyTtsAttempts++;
+    this.usage.earlyTtsChars += chars;
+    this.usage.ttsChars += chars;
+    this.onMeter?.();
   }
 
   private async launchSpeculative(basisText: string, basisNorm: string) {
@@ -2245,6 +2473,17 @@ export class RealtimeSession {
     if (this.speculativeMode === 'off' || this.mode !== 'full') return;
     if (this.speculativeMode === 'gated' && !this.canStartGatedSpeculation()) return;
     if (this.speculativeAttempts >= this.speculativeMaxAttempts) return;
+    // New ASR partials in the same pause may cancel a stale draft but should
+    // not spend all attempts before the next speech segment.
+    if (this.streaming) {
+      if (this.speculativeMode !== 'gated' && this.lastDraftVoiceAt >= 0 && this.lastLoudAt - this.lastDraftVoiceAt < 200) return;
+      this.lastDraftVoiceAt = this.lastLoudAt;
+      if (this.cfg.tts.provider === 'volc' && this.outputVoice !== 'off'
+        && Date.now() - this.lastSpeechWarmup > 4000) {
+        this.lastSpeechWarmup = Date.now();
+        void warmTts(this.cfg.tts, this.sessionAbort.signal);
+      }
+    }
     this.speculativeAttempts++;
     this.usage.speculativeAttempts++;
     const abort = new AbortController();
@@ -2267,6 +2506,7 @@ export class RealtimeSession {
       promise: Promise.resolve(),
     };
     this.speculative = spec;
+    this.traceAudio('draft', this.partialEndMs, basisNorm.length);
     const signal = AbortSignal.any([this.sessionAbort.signal, abort.signal]);
     const prefix = this.systemPrompt(this.explicitCues), updates = this.contextUpdates();
     const historyRaw = this.trimmedHistory(signal);
@@ -2295,21 +2535,42 @@ export class RealtimeSession {
             if (signal.aborted) break;
           }
         } else {
-          // Output-gated SpecRun: buffer tokens & tool calls strictly in memory;
-          // ZERO audio, ZERO events, ZERO tool dispatches until ASR final promotes it.
+          // No client audio, events or tool dispatch before promotion. The opt-in
+          // path can prime one plain clause, never the rest of a discarded turn.
+          let preview = this.earlyTts && !this.avatarEnabled && !this.meeting && !this.explicitCues &&
+            !mayRequestVoiceChange(basisText) && this.outputVoice === 'full';
+          const firstClause = preview ? new SentenceChunker(4, 40) : undefined;
+          const inspect = (delta: string, end = false) => {
+            if (!preview || this.speculative !== spec || spec.toolCalls.length || spec.textTruncated) return;
+            const { head, marks } = peekVisibleHead(spec.fullText, false);
+            if (marks.length || head.startsWith(SILENT) || head !== spec.fullText.trimStart()) {
+              preview = false;
+              return;
+            }
+            const piece = (end ? firstClause!.flush() : firstClause!.push(delta))[0];
+            if (!piece) return;
+            preview = false;
+            const plain = piece.replace(META_NOTE, '');
+            if (plain === piece && /[\p{L}\p{N}]/u.test(plain)) this.primeSpeech(spec, plain, signal);
+          };
           for await (const ev of chat(llm, messages, tools, signal, 800, meter.progress, () => {
             spec.llmFirstTokenAt ??= Date.now();
           })) {
             if (signal.aborted) break;
             if (ev.type === 'text') {
               spec.fullText += ev.delta;
+              inspect(ev.delta);
               spec.onUpdate?.();
             } else if (ev.type === 'tool_calls') {
+              preview = false;
+              if (this.speculative === spec) spec.earlySpeech?.stop();
               spec.toolCalls = ev.calls;
               spec.callsComplete = ev.complete;
               spec.onUpdate?.();
             } else if (ev.type === 'end') {
               spec.textTruncated = ev.truncated;
+              if (ev.truncated && this.speculative === spec) spec.earlySpeech?.stop();
+              else inspect('', true);
               spec.onUpdate?.();
             }
           }
@@ -2317,6 +2578,7 @@ export class RealtimeSession {
       } catch (err) {
         if (!signal.aborted) {
           spec.failed = true;
+          spec.earlySpeech?.stop();
           spec.error = err;
         }
       } finally {
@@ -2330,6 +2592,7 @@ export class RealtimeSession {
 
   private consumeSpeculative(finalText: string): { promoted?: SpeculativeRun; prefillHit: boolean } {
     const spec = this.speculative;
+    this.lastDraftVoiceAt = -1;
     const prefillHit = Boolean(this.lastPrefillBasisNorm && isSpeculativeMatch(this.lastPrefillBasisNorm, finalText));
     this.lastPrefillBasisNorm = '';
     this.speculativeAttempts = 0;
@@ -2342,6 +2605,7 @@ export class RealtimeSession {
     }
     const freshContext = spec.epoch === this.contextEpoch && this.canStartGatedSpeculation();
     if (spec.mode === 'gated' && freshContext && !spec.failed && !spec.abort.signal.aborted && isSpeculativeMatch(spec.basisNorm, finalText)) {
+      if (spec.previewTrace) spec.previewTrace.finalMatch = true;
       this.usage.speculativeHits++;
       spec.promoteMeter?.();
       return { promoted: spec, prefillHit: false };
@@ -3091,6 +3355,7 @@ export class RealtimeSession {
       markSeq: 0, pendingMarks: [], emittedMarks: [], queuedMs: 0,
       abort: new AbortController(), phase: 'thinking',
       segments: [], spokenText: '', audioStarted: false, queue: [], ttsDone: false,
+      clientHold: this.clientHold && this.playbackMode === 'client' && !this.avatarEnabled,
       sentMs: 0, playBase: 0, held: false, chunkSeq: 0, chunks: new Map(), ackedMs: 0,
       startedAt: Date.now(), userEndAt, speechStoppedAt,
     };
@@ -3101,6 +3366,12 @@ export class RealtimeSession {
     if (!announcing?.length) this.cancelFarewell();
     if (this.current && this.current.phase !== 'done') this.stopRun(this.current, 'superseded');
     const run = this.newRun(inputTurn, fromUser);
+    // After the model explicitly waited for a continuation, allow another
+    // short pause in that same utterance. Queue speech, never delay ASR or TTS.
+    if (this.earlyTts && fromUser && run.speechStoppedAt && this.lastSilentAt &&
+        this.speechStartedAt >= this.lastSilentAt && this.speechStartedAt - this.lastSilentAt < ACTIVE_WINDOW_MS) {
+      run.notBefore = run.speechStoppedAt + HOLD_MS;
+    }
     if (this.nextFollowupEphemeral && !fromUser) {
       run.ephemeralMemory = true;
       this.nextFollowupEphemeral = false;
@@ -3114,6 +3385,11 @@ export class RealtimeSession {
       run.announceMode = this.announceMode;
     }
     this.current = run;
+    const pre = promotedSpec?.earlySpeech;
+    if (pre) {
+      run.earlySpeech = pre;
+      run.abort.signal.addEventListener('abort', pre.stop, { once: true });
+    }
     try {
       await this.runResponse(run, false, false, promotedSpec);
     } catch (err) {
@@ -3122,6 +3398,9 @@ export class RealtimeSession {
         this.error('upstream_error', err instanceof LlmError ? err.userMessage : '回复生成失败');
         this.failRun(run);
       }
+    } finally {
+      pre?.stop();
+      run.earlySpeech = undefined;
     }
   }
 
@@ -3131,6 +3410,7 @@ export class RealtimeSession {
     const minutes = this.meeting && run.inputTurn && last?.role === 'user' && minutesRequested.test(last.content);
     const minutesCard = !!minutes && this.canShowCard(run);
     if (minutesCard) run.minutesCard = true;
+    this.prepareVoiceSocket();
     const useSpec = Boolean(promotedSpec && !speechOnly && !voiceFollowup && !minutes);
     if (promotedSpec && !useSpec) promotedSpec.abort.abort('incompatible_run');
     let messages: ChatMessage[] = [];
@@ -3180,7 +3460,22 @@ export class RealtimeSession {
           await new Promise<void>(r => { wake = r; });
           continue;
         }
-        await this.speakSegment(run, item);
+        if (this.streaming && !run.avatarEnabled && run.audioStarted) {
+          // Keep headroom without synthesizing an entire long narrative the
+          // listener may interrupt. Only pause between complete segments.
+          let deferred = false;
+          while (!this.closed && !run.abort.signal.aborted && this.current === run) {
+            const excess = run.queuedMs - this.playedMs(run) - 3000;
+            if (!run.held && excess <= 0) break;
+            if (!deferred) this.traceAudio('defer_segment', Math.round(run.queuedMs - this.playedMs(run)));
+            deferred = true;
+            await waitForContinuation(run.held ? 40 : Math.min(250, Math.ceil(excess)), undefined, { signal: run.abort.signal });
+          }
+          if (this.closed || run.abort.signal.aborted || this.current !== run) return;
+        }
+        const speaking = this.speakSegment(run, item);
+        if (segmentQueue.length) this.prepareVoiceSocket();
+        await speaking;
       }
     })().catch(err => {
       if (run.abort.signal.aborted) return;
@@ -3222,6 +3517,7 @@ export class RealtimeSession {
       const assigned = nextSeqMarks(marks);
       run.firstSegmentQueuedAt ??= Date.now();
       segmentQueue.push({ text, marks: assigned });
+      if (run.segments.length && segmentQueue.length === 1) this.prepareVoiceSocket();
       const separator = sentenceSpace(emittedPlain, text);
       emittedHistory += separator + this.formatMarkedText(text, assigned);
       emittedPlain += separator + text;
@@ -3373,6 +3669,7 @@ export class RealtimeSession {
     }
     let standaloneMarks: SegMark[] = [];
     if (silent) {
+      if (this.earlyTts && run.userEndAt && !run.abort.signal.aborted) this.lastSilentAt = Date.now();
       segmentQueue.length = 0;
       carryMarks.length = 0;
       toolCalls = [];
@@ -3643,30 +3940,63 @@ export class RealtimeSession {
     }
     const seg: Segment = { text, marks, separator: '', startMs: run.queuedMs, textOffset: 0, announced: false, audioMs: 0, done: false };
     run.segments.push(seg);
-    const ttsProvider = this.cfg.tts.provider === 'local' ? 'local'
+    const ttsProvider = this.stepTts ? 'stepfun'
+      : this.cfg.tts.provider === 'local' ? 'local'
       : DEEPSEEK_VOICES.includes(this.speaker) ? 'deepseek'
       : 'volc';
+    const pre = run.earlySpeech;
+    run.earlySpeech = undefined;
+    let cached: { pcm: Buffer; at: number } | undefined;
+    if (pre && (ttsProvider === 'volc' || ttsProvider === 'stepfun') && !pre.signal.aborted && !run.holdForVoice && !run.avatarEnabled &&
+        pre.key === this.speechKey(text, run.rate)) {
+      // A confirmed request is no longer a speculative hold. Its transport
+      // timeout still applies, but expiry must not submit the clause twice.
+      clearTimeout(pre.expiry);
+      cached = await pre.first;
+      if (this.closed || run.abort.signal.aborted || this.current !== run || !this.checkAccess()) return;
+      if (pre.signal.aborted || pre.key !== this.speechKey(text, run.rate)) cached = undefined;
+    }
+    if (!cached) pre?.stop();
     if (ttsProvider === 'deepseek') this.usage.ttsBillingDeepSeek += deepseekBillingChars(text);
+    else if (pre && cached) {
+      if (pre.trace) pre.trace.result = 'used';
+      this.usage.earlyTtsHits++;
+      this.usage.earlyTtsUsedChars += pre.chars;
+      run.firstTtsStartAt = pre.started;
+      run.firstTtsByteAt = cached.at;
+      run.earlyTtsLeadMs = (run.userEndAt ?? run.startedAt) - pre.started;
+      run.earlyPcmLeadMs = (run.userEndAt ?? run.startedAt) - cached.at;
+    } else if (ttsProvider === 'stepfun') this.usage.ttsChars += stepBillingChars(text);
     else if (ttsProvider === 'volc') this.usage.ttsChars += volcTtsBillingChars(text, isLegacyVolcTts(this.cfg.tts));
     this.onMeter?.();
     if (this.closed) return;
     const bytesPerMs = (run.rate * 2) / 1000;
-    const chunkBytes = bytesPerMs * CHUNK_MS;
+    const chunkBytes = bytesPerMs * this.chunkMs;
     let leftover: Buffer | null = null;
     const request = {
       text, speaker: this.speaker, sampleRate: run.rate, instruct: this.styleInstruct || undefined,
       speechRate: this.speechRate, loudnessRate: this.loudnessRate, volumeDb: this.volumeDb,
       sessionId: this.id, signal: run.abort.signal,
     };
-    const stream = ttsProvider === 'local' ? synthesizeLocal({ url: this.cfg.tts.localUrl, defaultSpeaker: this.cfg.tts.defaultSpeaker, offline: this.cfg.llm.offline }, request)
+    async function* resume(first: Buffer, rest: AsyncGenerator<Buffer>) {
+      yield first;
+      yield* rest;
+    }
+    const stream = pre && cached ? resume(cached.pcm, pre.stream)
+      : ttsProvider === 'local' ? synthesizeLocal({ url: this.cfg.tts.localUrl, defaultSpeaker: this.cfg.tts.defaultSpeaker, offline: this.cfg.llm.offline }, request)
       : ttsProvider === 'deepseek' ? synthesizeDeepSeek(this.cfg.deepseek, request)
-      : synthesize(this.cfg.tts, request);
-    const ttsStart = performance.now();
+      : this.stepTts?.synthesize(request) ?? synthesize(this.cfg.tts, request);
     run.firstTtsStartAt ??= Date.now();
     for await (const pcm of stream) {
       if (run.abort.signal.aborted || run.phase === 'done') return;
       run.firstTtsByteAt ??= Date.now();
       if (!seg.announced) {
+        if (!run.audioStarted && run.notBefore && run.notBefore > Date.now()) {
+          const start = Date.now();
+          await waitForContinuation(run.notBefore - start, undefined, { signal: run.abort.signal });
+          if (this.closed || run.abort.signal.aborted || this.current !== run || !this.checkAccess()) return;
+          run.continuationWaitMs = Date.now() - start;
+        }
         seg.announced = true;
         seg.startMs = run.queuedMs;
         seg.separator = sentenceSpace(run.spokenText, text);
@@ -3681,7 +4011,7 @@ export class RealtimeSession {
           this.cancelAvatarThinkGlance();
           this.emit('response.audio.started', {
             run_id: run.id, turn_id: run.turnId,
-            tts_first_packet_ms: Math.round(performance.now() - ttsStart),
+            tts_first_packet_ms: Math.max(0, run.firstTtsByteAt - run.firstTtsStartAt),
             ...(ttsProvider === 'local' && { speaker: request.speaker }),
           });
           // First spoken audio of the run: apply for one GPU slot exactly once. A rejected
@@ -3698,11 +4028,11 @@ export class RealtimeSession {
       while (buf.length >= chunkBytes) {
         const chunk = buf.subarray(0, chunkBytes);
         const chunkOffsetMs = run.queuedMs;
-        run.queue.push({ buf: chunk, ms: CHUNK_MS, seg, segOffsetMs: seg.audioMs });
+        run.queue.push({ buf: chunk, ms: this.chunkMs, seg, segOffsetMs: seg.audioMs });
         // Mirror audio into the sidecar at enqueue time (never from pumpAudio, which may hold chunks).
         if (run.avatarActive) this.avatarBridge?.pushAudio(run.id, Buffer.from(chunk), run.rate, chunkOffsetMs);
-        seg.audioMs += CHUNK_MS;
-        run.queuedMs += CHUNK_MS;
+        seg.audioMs += this.chunkMs;
+        run.queuedMs += this.chunkMs;
         buf = buf.subarray(chunkBytes);
       }
       if (buf.length) leftover = Buffer.from(buf);
@@ -3732,7 +4062,7 @@ export class RealtimeSession {
   private playedMs(run: Run) {
     if (run.stoppedAtMs !== undefined) return run.stoppedAtMs;
     if (!run.playBase) return 0;
-    return Math.max(run.ackedMs, Math.min(run.sentMs, Date.now() - run.playBase));
+    return Math.max(run.ackedMs, Math.min(run.sentMs, (run.frozenAt ?? Date.now()) - run.playBase));
   }
 
   private schedulePump(run: Run, delay: number) {
@@ -3745,16 +4075,46 @@ export class RealtimeSession {
     run.pump = setTimeout(() => { run.pump = undefined; this.pumpAudio(run); }, delay);
   }
 
-  /** Send queued audio at most LEAD_MS ahead of the estimated playhead. */
+  // Fill during the browser's 50 ms startup window. If the first byte was
+  // already late, allow a larger reserve. Each new packet wakes the pump.
+  private initialReserveWait(run: Run, now: number) {
+    if (!this.streaming || !run.clientHold || run.sentMs || run.held || !run.queue.length ||
+        run.ttsDone || run.segments[0]?.done || !run.firstAudioAt ||
+        run.firstTtsByteAt === undefined || run.firstTtsStartAt === undefined) return 0;
+    const late = run.firstTtsByteAt - run.firstTtsStartAt >= 360;
+    if (run.queuedMs >= (late ? 4 : 3) * this.chunkMs) return 0;
+    const limit = late ? 540 : 150;
+    return Math.max(0, limit - Math.max(0, now - run.firstAudioAt));
+  }
+
+  /** Send queued audio at most the negotiated lead ahead of the estimated playhead. */
   private pumpAudio(run: Run) {
     if (run.phase !== 'speaking' || this.closed) return;
     const now = Date.now();
+    // The microphone may already have speech frames before VAD declares onset.
+    // Recheck at the actual binary boundary. Leave all existing hold, stop and
+    // release decisions intact, and never spin indefinitely on background noise.
+    if (this.streaming && run.userEndAt && !run.sentMs && !run.held && run.queue.length &&
+        run.firstAudioAt && now - run.firstAudioAt < HOLD_MS &&
+        (this.userSpeaking || this.consecutiveLoudFrames > 0 ||
+          (this.lastLoudAt > run.userEndAt && now - this.lastLoudAt < 80))) {
+      this.schedulePump(run, 40);
+      return;
+    }
+    const reserveWait = this.initialReserveWait(run, now);
+    if (reserveWait) {
+      this.traceAudio('reserve', reserveWait, run.queuedMs);
+      this.schedulePump(run, reserveWait);
+      return;
+    }
     let heldForSegDone = false;
     let heldForVideo = false;
     if (!run.held) {
+      const leadMs = run.clientHold ? 360 : this.streaming ? 100 : 500;
       while (run.queue.length) {
         if (!run.playBase || run.sentMs <= now - run.playBase) run.playBase = now - run.sentMs; // starved: restart clock
-        if (run.sentMs - (now - run.playBase) > LEAD_MS) break;
+        // Only a client that can freeze queued Web Audio buffers may receive extra lead.
+        if (run.sentMs - (now - run.playBase) > leadMs) break;
         const next = run.queue[0];
         const hasLaterSegChunk = run.queue.some((q, idx) => idx > 0 && q.seg === next.seg);
         if (this.shouldHoldChunkForMarks(run, next, hasLaterSegChunk)) {
@@ -3773,6 +4133,7 @@ export class RealtimeSession {
         }
         run.queue.shift();
         const { buf, ms, seg, segOffsetMs } = next;
+        if (this.traceSpeech && run.sentMs && run.playBase) this.traceAudio('pump', Math.round(run.sentMs), Math.round(run.queuedMs - run.sentMs));
         const chunkId = `${run.id}_c${++run.chunkSeq}`;
         seg.lastChunkId = chunkId;
         run.chunks.set(chunkId, ms);
@@ -3824,6 +4185,8 @@ export class RealtimeSession {
             ...(segmentToTtsFirstByteMs !== undefined && { segmentToTtsFirstByteMs }),
             ...(firstAudioFromVadEndMs !== undefined && { firstAudioFromVadEndMs }),
             ...(run.speculativeKind && { speculative: run.speculativeKind }),
+            ...(run.earlyTtsLeadMs !== undefined && { earlyTtsLeadMs: run.earlyTtsLeadMs, earlyPcmLeadMs: run.earlyPcmLeadMs }),
+            ...(run.continuationWaitMs !== undefined && { continuationWaitMs: run.continuationWaitMs }),
             ...(run.holdForVoice && { holdForVoice: true }),
             ...(run.minutesCard && { minutesCard: true }),
             ...(run.fastControl && { fastControl: true }),
@@ -3836,7 +4199,7 @@ export class RealtimeSession {
       if ((run.cuesEnabled || run.avatarEnabled) && !run.queue.length) this.flushSettledMarks(run);
     }
     if (run.queue.length || !run.ttsDone) {
-      if (run.queue.length && !run.held && !heldForSegDone) this.schedulePump(run, CHUNK_MS / 2);
+      if (run.queue.length && !run.held && !heldForSegDone) this.schedulePump(run, this.chunkMs / 2);
       return;
     }
     if (run.cuesEnabled || run.avatarEnabled) this.flushSettledMarks(run);
@@ -3845,7 +4208,11 @@ export class RealtimeSession {
     // Last packet is out: audio.done now, response.ended once playback is confirmed.
     run.phase = 'draining';
     this.emit('response.audio.done', { run_id: run.id, turn_id: run.turnId });
-    const remaining = Math.max(0, run.sentMs - (now - run.playBase));
+    if (run.frozenAt === undefined) this.armDrainTimeout(run);
+  }
+
+  private armDrainTimeout(run: Run) {
+    const remaining = Math.max(0, run.sentMs - (Date.now() - run.playBase));
     run.drainTimer = setTimeout(() => this.finishRun(run, 'completed'), remaining + (this.playbackMode === 'client' ? 3000 : 50));
   }
 
@@ -4029,8 +4396,12 @@ export class RealtimeSession {
 
   private interrupt(run: Run, reason: string) {
     if (run.phase === 'done') return;
+    // A resumed sentence before any audio actually played gives us new
+    // evidence of the speaker's pacing. Retain the same short active window.
+    if (run.notBefore && !run.sentMs && reason === 'user_speech') this.lastSilentAt = Date.now();
     if (this.pendingFarewell?.run === run) this.cancelFarewell();
     this.avatarFlushRun(run);
+    this.traceAudio('interrupt');
     this.usage.interrupts++;
     if (!run.audioStarted) {
       // Still thinking: drop it and merge the next user utterance with the previous one.
@@ -5103,10 +5474,10 @@ export class RealtimeSession {
       ? BAILIAN_YUAN_PER_SECOND[this.cfg.bailian.model] * 3600
       : { local: 0, deepseek: 0.78, volc: /seedasr/.test(this.cfg.asr.resourceId) ? 1 : 4.5 }[this.asrProvider];
     const perSearch = { deepseek: 0.005, bocha: 0.036, tavily: 0.056, bing: 0, off: 0 }[this.cfg.search.provider];
-    const volcPer10k = volcTtsYuanPer10k(this.cfg.tts);
+    const yuanPer10k = this.stepTts ? 0.95 : volcTtsYuanPer10k(this.cfg.tts);
     return {
       asr: ((this.usage.asrMs + (this.asr?.audioMs ?? 0)) / 3600000) * asrPerHour + this.searchCalls * perSearch,
-      tts: (this.cfg.tts.provider === 'local' ? 0 : (this.usage.ttsChars / 10000) * volcPer10k) + (this.usage.ttsBillingDeepSeek / 10000) * 3,
+      tts: (this.cfg.tts.provider === 'local' ? 0 : (this.usage.ttsChars / 10000) * yuanPer10k) + (this.usage.ttsBillingDeepSeek / 10000) * 3,
       llm: this.settledLlmYuan,
       vision: this.settledVisionYuan,
     };
@@ -5133,6 +5504,8 @@ export class RealtimeSession {
     const total = unknownTotal ? null : cost.asr + cost.tts + cost.llm + cost.vision;
     const sorted = [...this.latencies].sort((a, b) => a - b);
     const record = {
+      ...(this.traceSpeech && { previews: this.previews, audioTrace: this.audioTrace }),
+      ...(this.stepTimings.length && { stepTimings: this.stepTimings }),
       at: new Date(endedAt).toISOString(), session: this.id, reason, minutes: +minutes.toFixed(2), ...this.usage, asrMs: Math.round(this.usage.asrMs),
       costYuan: {
         asr: +cost.asr.toFixed(4), tts: +cost.tts.toFixed(4), llm: this.unknownLlmCost ? null : +cost.llm.toFixed(4),

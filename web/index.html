@@ -706,7 +706,14 @@ function onEvent(ev) {
       }
       confirmedVoice = $('voice').value;
       desk?.setVoice(confirmedVoice);
-      send({ action: 'change_voice', voice_name: $('voice').value });
+      if (d.tts_provider === 'stepfun') {
+        const option = new Option('阶跃 · 服务端音色', 'stepfun', false, true);
+        $('voice').add(option);
+        $('voice').disabled = true;
+      } else {
+        send({ action: 'change_voice', voice_name: $('voice').value });
+      }
+      if (d.audio_hold === true) send({ action: 'media.configure', audio_hold: true });
       send({ action: 'client_context.update', context: { time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone } });
       if (desk) {
         if (!d.local_only) { stop(); setStatus('服务端未确认本地模式，请检查版本'); break; }
@@ -856,6 +863,8 @@ function onEvent(ev) {
       desk?.setOutputState({ paused: false, speaking: true });
       setState('ai', '可以随时插话');
       break;
+    case 'response.audio.hold': freezePlayback(d.run_id); break;
+    case 'response.audio.release': thawPlayback(d.run_id); break;
     case 'response.audio.context': pendingCtx = d; break;
     case 'output.transcript.updated': case 'output.transcript.done':
       if (d.run_id !== sub.run) aiBubble = null;
@@ -946,6 +955,45 @@ function onEvent(ev) {
   }
 }
 
+// Stop only this run's output nodes. Keep the microphone and AudioContext clock running.
+function freezePlayback(run) {
+  const p = player;
+  if (!p || p.run !== run || p.stopped || p.frozen) return;
+  p.frozen = true;
+  const t = ctx.currentTime;
+  for (const s of [...p.sources]) {
+    const played = Math.min(s.dur, Math.max(0, t - s.at));
+    s.offset = (s.offset || 0) + played;
+    s.dur -= played;
+    s.node.onended = null;
+    s.node.stop();
+    if (s.dur < 0.5 / OUT_RATE) s.complete();
+  }
+}
+function thawPlayback(run) {
+  const p = player;
+  if (!p || p.run !== run || p.stopped || !p.frozen) return;
+  p.frozen = false;
+  p.next = ctx.currentTime + 0.02;
+  for (const s of p.sources) {
+    const node = ctx.createBufferSource();
+    node.buffer = s.node.buffer;
+    node.connect(outGain);
+    s.node = node;
+    s.at = p.next;
+    node.onended = s.complete;
+    node.start(s.at, s.offset);
+    p.next += s.dur;
+  }
+  maybeComplete();
+}
+function partialProgress(p) {
+  const s = p.frozen ? p.sources[0] : p.sources.find(s => ctx.currentTime >= s.at && ctx.currentTime < s.at + s.dur);
+  if (!s) return 0;
+  const dt = p.frozen ? 0 : Math.min(s.dur, Math.max(0, ctx.currentTime - s.at));
+  return Math.round(((s.offset || 0) + dt) * 1000);
+}
+
 function onAudio(buf) {
   if (!player || !pendingCtx || pendingCtx.run_id !== player.run) return;
   const c = pendingCtx; pendingCtx = null;
@@ -968,8 +1016,8 @@ function onAudio(buf) {
   const p = player;
   const entry = { node, at, dur: ab.duration, id: c.chunk_id };
   p.sources.push(entry);
-  node.onended = () => {
-    if (p.stopped) return;
+  node.onended = entry.complete = () => {
+    if (p.stopped || p !== player || !p.sources.includes(entry)) return;
     p.sources = p.sources.filter(s => s !== entry);
     send({ action: 'playback.chunk.completed', run_id: p.run, turn_id: p.turn, chunk_id: c.chunk_id });
     maybeComplete();
@@ -987,9 +1035,8 @@ function maybeComplete() {
 function stopPlayback(runId, reason) {
   if (!player || (runId && player.run !== runId)) return;
   const p = player; p.stopped = true; player = null;
-  let played = 0;
+  const played = partialProgress(p);
   for (const s of p.sources) {
-    if (ctx.currentTime >= s.at && ctx.currentTime < s.at + s.dur) played = Math.round((ctx.currentTime - s.at) * 1000);
     try { s.node.stop(); } catch {}
   }
   send({ action: 'playback.stopped', run_id: p.run, turn_id: p.turn, played_audio_ms: played });
@@ -1041,6 +1088,12 @@ function stop(closeWs = true) {
   micNode?.disconnect(); micNode = null;
   micStream?.getTracks().forEach(t => t.stop()); micStream = null;
   if (player) player.stopped = true;
+  const fixedVoice = $('voice').querySelector('option[value="stepfun"]');
+  if (fixedVoice) {
+    fixedVoice.remove();
+    $('voice').disabled = false;
+    $('voice').value = confirmedVoice;
+  }
   ctx?.close(); ctx = null; player = null; analyser = outAnalyser = null; orb.level(0);
   $('call').classList.remove('end'); $('call').setAttribute('aria-label', '开始通话');
   $('mute').disabled = true; $('mute').classList.remove('on'); muted = false;

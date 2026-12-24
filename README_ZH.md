@@ -23,7 +23,7 @@
 - **兼容 MOSS-Live / OpenAI Realtime 的实时接口（`/v1/realtime`）**：开箱即用的 WebSocket 实时语音服务（支持标准档 `duplex-live-1` 与零 TTS 省钱无声行动档 `vivic-live-dive` / `output_voice: full|brief|off`），内置独立密钥分发与用量计量（`src/admin.ts`）、附件上传（`/v1/files`）与基于原生 `node:sqlite` 的用户长期记忆。
 - **云端 API 与全离线本地部署一键切换**：仅改环境变量，即可在云端方案（DeepSeek / 任意 OpenAI 兼容大模型 + 火山豆包流式识别 2.0 / 阿里百炼识别 + 火山豆包语音合成 3.0）与 100% 断网本地显卡方案（SGLang / Ollama + CPU Sherpa-ONNX Paraformer + Qwen3-TTS 流式语音克隆）间无缝切换。
 - **音画同步与交互卡片**：支持边说话边按帧触发 `[cue:...]` 展板/黑板高亮标记（`response.cue`）、右侧结构化卡片弹出（`show_card`）、一句话实时切换音色（`change_voice`）、说「拜拜」后播完道别再温和挂断（`end_call`）以及后台任务委派。
-- **低延迟优化与按需只读看屏**：内置全链路六段时钟遥测、确定性零大模型快控（音量/语速/暂停/继续/取消单任务）、可选云端连接预热与停顿窗安全推测执行（`LIVE_SPECULATIVE_MODE=prefill|gated`，结果在定稿前严格不出音不出副作用），并支持基于 `tagged-v1` 的按需只读看屏与控件吸附画圈标注（`look_screen` + 双重隐私闸门，主对话模型保持纯文本低成本）。
+- **低延迟优化与按需只读看屏**：内置全链路六段时钟遥测、确定性零大模型快控（音量/语速/暂停/继续/取消单任务）、可选云端连接预热与停顿窗安全推测执行（`LIVE_SPECULATIVE_MODE=prefill|gated`，定稿前不向客户端播放音频或执行工具，另行开启提前合成可能计费），并支持基于 `tagged-v1` 的按需只读看屏与控件吸附画圈标注（`look_screen` + 双重隐私闸门，主对话模型保持纯文本低成本）。
 - **自带零外链离线交互工作台（`/demo`）**：内置博物馆讲解、会议纪要与自由对话三种交互场景，支持本地预置音色切换、5 秒本人音色复刻与 9 类卡片渲染。
 
 ---
@@ -167,6 +167,30 @@ node src/admin.ts keys list                 # 查看所有密钥
 node src/admin.ts keys disable <租户编号>    # 立即停用指定密钥
 node src/admin.ts usage [租户编号]           # 查看用量统计
 ```
+
+### 可选的流式播放与阶跃语音合成
+
+保留上面的 DeepSeek 和火山密钥，在服务端环境中设置 `STEPFUN_API_KEY`。下面的示例使用[阶跃 WebSocket 语音合成](https://platform.stepfun.com/docs/zh/api-reference/audio/ws-audio)。使用火山合成时，保留 `LIVE_TTS_PROVIDER=volc`，去掉阶跃音色和密钥即可单独试用流式播放。
+
+```env
+LIVE_LLM_PROFILE=deepseek
+LIVE_LLM_MODEL=deepseek-flash
+LIVE_LLM_EXTRA_BODY={"thinking":{"type":"disabled"}}
+LIVE_ASR_PROVIDER=volc
+LIVE_ASR_END_WINDOW_MS=500
+LIVE_TTS_PROVIDER=stepfun
+LIVE_TTS_SPEAKER=jingdiannvsheng
+LIVE_STREAMING_VOICE=1
+LIVE_SPECULATIVE_MODE=gated
+LIVE_SPECULATIVE_STABLE_MS=200
+LIVE_SPECULATIVE_MAX_ATTEMPTS=3
+LIVE_EARLY_TTS=0
+```
+
+- **插话与续播**。服务端关闭数字人功能后，完整会话可以开启流式播放。网页看到 `session_attached` 声明支持 `audio_hold` 后，通过 `media.configure` 发送 `audio_hold: true`。自有客户端只有在支持以下行为时才应开启。收到 `response.audio.hold` 时暂停对应 `run_id` 的输出，保持麦克风采集。收到 `response.audio.release` 时从暂停位置续播，收到 `response.audio.stop` 时丢弃余音。每块音频实际播完才发送回执。未协商的客户端在流式模式下使用较短的服务端缓冲。
+- **等待与费用**。识别期间可以预先连接阶跃，每通电话最多保留一个空闲连接。合成不稳定时，起播前会短暂等待音频积累。另开 `LIVE_EARLY_TTS=1` 后，每次符合条件的 gated 草稿最多提前送出首个分句，废弃的合成也可能计费。仅当识别定稿命中草稿且播报文字、音色和输出设置一致时才复用。提前合成默认关闭。
+- **诊断**。开启 `LIVE_VOICE_TIMING=1` 后，用量日志会增加有条数上限的耗时与原因记录。`stepTimings[].waitMs` 是等待连接就绪的时间，`afterTextMs` 是提交文字到收到首包的时间，`maxGapMs` 和 `endWaitMs` 分别记录最大包间隔与末包后的等待。对比 `earlyTtsAttempts` 和 `earlyTtsHits` 可检查无效合成。阶跃按每百万加权字符 95 元估算，包含废弃的提前合成，实际费用以账单为准。
+- **兼容性**。阶跃使用服务端固定音色，不支持通话中切换音色、语速和音量。原始音频为 24 kHz PCM，按会话协商的采样率输出。默认供应商和推测设置保持原样。
 
 ---
 
